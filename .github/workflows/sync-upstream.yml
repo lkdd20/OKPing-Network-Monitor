@@ -2,7 +2,7 @@ name: Sync upstream
 
 on:
   schedule:
-    - cron: '17 */6 * * *'
+    - cron: '27 */6 * * *'
   workflow_dispatch:
   push:
     branches:
@@ -15,20 +15,61 @@ permissions:
 
 concurrency:
   group: sync-upstream-main
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - name: Sync fork main from upstream
+      - name: Check out fork
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge upstream while preserving fork workflows
         env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
+          UPSTREAM_REPOSITORY: okpingnet/OKPing-Network-Monitor
         shell: bash
         run: |
           set -euo pipefail
-          gh api --method POST \
-            -H "Accept: application/vnd.github+json" \
-            "repos/${REPO}/merge-upstream" \
-            -f branch='main'
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
+          git fetch --no-tags upstream +refs/heads/main:refs/remotes/upstream/main
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Fork main already contains the latest upstream commit."
+            # Only record maintenance after 30 days without a new main commit.
+            now="$(date -u +%s)"
+            last="$(git log -1 --format=%ct)"
+            if (( now - last >= 30 * 86400 )); then
+              git commit --allow-empty -m "chore: record scheduled sync maintenance"
+              git push origin HEAD:main
+            fi
+            exit 0
+          fi
+
+          if ! git merge --no-commit --no-ff upstream/main; then
+            if ! git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+              echo "Unable to start the upstream merge." >&2
+              exit 1
+            fi
+          fi
+
+          # Keep the fork workflow files exactly as they were before merging.
+          git restore --source=HEAD --staged --worktree -- .github/workflows
+          unresolved="$(git diff --name-only --diff-filter=U)"
+          if [[ -n "$unresolved" ]]; then
+            printf "Upstream conflicts require review:\n%s\n" "$unresolved" >&2
+            git merge --abort
+            exit 1
+          fi
+          if ! git diff --cached --quiet HEAD -- .github/workflows; then
+            echo "Refusing to alter fork workflows." >&2
+            git merge --abort
+            exit 1
+          fi
+
+          git commit -m "chore: sync upstream (preserve fork workflows)"
+          git push origin HEAD:main
